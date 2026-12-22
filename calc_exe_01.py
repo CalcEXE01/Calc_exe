@@ -41,7 +41,6 @@ EXOTIC_NAMES = {
 
 def get_ionic_potential(el):
     return (ELEMENT_PHYSICS[el][1] / ELEMENT_PHYSICS[el][2]) if el in ELEMENT_PHYSICS else 5.0
-
 def parse_component(col_name):
     name = str(col_name).strip()
     if name in ['F', 'Cl']:
@@ -67,7 +66,7 @@ def parse_ima_formula(chem_str, min_name=""):
     elif min_name == 'Zinnwaldite':
         s = 'KLiFe^2+^Al(AlSi_3_O_10_)F_2_'
 
-    if any(bad in s for bad in ['·', 'x', 'y', 'n', '&lt;', '&gt;', 'N^3-^', 'C_2_']):
+    if any(bad in s for bad in ['·', 'x', 'y', '&lt;', '&gt;', 'N^3-^', 'C_2_']):
         return None
     if re.search(r'[0-9]-[0-9]', s):
         return None
@@ -103,7 +102,6 @@ def parse_ima_formula(chem_str, min_name=""):
     s_se_te_total = counts.get('S', 0.0) + counts.get('Se', 0.0) + counts.get('Te', 0.0)
 
     if ox_total == 0:
-        # Разрешаем сульфиды, сульфосоли, арсениды и самородные элементы (Bi, Au, Ag, Cu и др.)
         if any(el in counts for el in ['F', 'Cl', 'H', 'O']):
             return None
         return {
@@ -155,7 +153,10 @@ def load_and_index_ima(db_source):
             if not any(st_val in str(row[stat_col]) for st_val in ['Approved', 'Grandfathered']) and m_name != 'Zinnwaldite':
                 continue
         m_info = parse_ima_formula(row[chem_col], m_name)
-        if m_info and 1.0 <= m_info['sum_heavy_cat'] <= 14.0:
+        if not m_info: continue
+        max_limit = 35.0 if m_info.get('is_sulfide') else 14.0
+        check_val = m_info['sum_atoms'] if m_info.get('is_sulfide') else m_info['sum_heavy_cat']
+        if 1.0 <= check_val <= max_limit:
             if m_name == 'Zinnwaldite': has_zinnwaldite = True
             grp = str(row[grp_col]).strip() if grp_col else 'Other'
             if grp in ['nan', '', 'None', 'Not in a structural group']: grp = 'Other'
@@ -190,10 +191,8 @@ def match_mineral_from_ima(models, cat_row, total_pos_charge, f_raw_mol=0.0, mea
     ]
     
     def get_family(el, allow_ca_ree=False, is_garnet=False):
-        if is_garnet and el in {'Fe', 'Mg', 'Mn', 'Ca'}:
-            return {'Fe', 'Mg', 'Mn', 'Ca'}
-        if allow_ca_ree and (el == 'Ca' or el in ree_set):
-            return {'Ca', 'Sr', 'Ba', 'Pb'} | ree_set
+        if is_garnet and el in {'Fe', 'Mg', 'Mn', 'Ca'}: return {'Fe', 'Mg', 'Mn', 'Ca'}
+        if allow_ca_ree and (el == 'Ca' or el in ree_set): return {'Ca', 'Sr', 'Ba', 'Pb'} | ree_set
         for fam in iso_families:
             if el in fam: return fam
         return {el}
@@ -276,14 +275,11 @@ def match_mineral_from_ima(models, cat_row, total_pos_charge, f_raw_mol=0.0, mea
         final_mod['name'] = " / ".join(normal_poly)
     final_mod['exotic_alternatives'] = exotic_poly
     return (final_mod, best_norm)
-
 def match_sulfide_from_ima(models, el_mol_row, include_exotic=False):
     tot_atoms = el_mol_row.sum()
     if tot_atoms == 0: return None
-    # Порог главных элементов 5.5% (чтобы Fe/Zn в блёклых рудах 2/29 = 6.9% учитывались, а примеси <5% не мешали)
     major_els = {el for el, val in el_mol_row.items() if val / tot_atoms > 0.055}
     
-    # Изоморфные семейства сульфидов и сульфосолей
     sulf_families = [
         {'Zn', 'Fe', 'Cd', 'Mn', 'Hg'},
         {'Cu', 'Ag'},
@@ -296,11 +292,30 @@ def match_sulfide_from_ima(models, el_mol_row, include_exotic=False):
             if el in fam: return fam
         return {el}
 
-    # Пирротин Fe(1-x)S: нормируем на 1 атом металла (Fe+Co+Ni+Mn = 1.00 -> Fe1.00S1.12)
+        # Перебор сверхструктурных политипов пирротина Fe(n-1)Sn с минимальным отклонением дефицита железа
     fe_grp = sum(el_mol_row.get(e, 0.0) for e in ['Fe', 'Co', 'Ni', 'Mn'])
     s_m = el_mol_row.get('S', 0.0)
-    if s_m > 0 and fe_grp > 0 and (fe_grp + s_m) / tot_atoms > 0.95 and 0.80 <= (fe_grp / s_m) <= 0.98:
-        return ({'name': 'Pyrrhotite', 'group': 'Pyrrhotite', 'is_sulfide': True, 's_count': 1.0}, 1.0 / fe_grp)
+    if s_m > 0 and fe_grp > 0 and (fe_grp + s_m) / tot_atoms > 0.95 and 0.80 <= (fe_grp / s_m) <= 1.02:
+        polytypes = [
+            ('Troilite-2C (FeS)', 1, 1),
+            ('Pyrrhotite-6C (Fe11S12)', 11, 12),
+            ('Pyrrhotite-11C (Fe10S11)', 10, 11),
+            ('Pyrrhotite-5C (Fe9S10)', 9, 10),
+            ('Pyrrhotite-4C (Fe7S8)', 7, 8),
+            ('Pyrrhotite (Fe6S7)', 6, 7),
+        ]
+        best_poly = None
+        min_fe_diff = 999.0
+        for p_name, ideal_fe, s_atoms in polytypes:
+            fe_calc = (fe_grp / s_m) * s_atoms
+            # Относительное отклонение от идеального заполнения катионной подрешётки (n-1)
+            rel_diff = abs(fe_calc - ideal_fe) / ideal_fe
+            if rel_diff < min_fe_diff:
+                min_fe_diff = rel_diff
+                best_poly = (p_name, s_atoms)
+        
+        p_label, s_norm_atoms = best_poly
+        return ({'name': p_label, 'group': 'Pyrrhotite', 'is_sulfide': True, 's_count': float(s_norm_atoms)}, float(s_norm_atoms) / s_m)
 
     candidates = []
     for mod in models:
@@ -311,7 +326,6 @@ def match_sulfide_from_ima(models, el_mol_row, include_exotic=False):
         for r_el in req_els: allowed_els |= get_sulf_family(r_el)
         if not major_els.issubset(allowed_els): continue
 
-        # Правило доминирующего компонента в позиции сульфида
         not_dom = False
         for r_el in req_els:
             fam = get_sulf_family(r_el)
@@ -328,7 +342,7 @@ def match_sulfide_from_ima(models, el_mol_row, include_exotic=False):
             meas_iso = sum(el_mol_row.get(e, 0.0) * norm for e in fam)
             prop_error += abs(meas_iso - r_cnt) / mod['sum_atoms']
             
-        if prop_error > 0.07: continue
+        if prop_error > 0.075: continue
 
         exotic_penalty = 0.0 if (include_exotic or not mod['is_exotic']) else 0.50
         grp_bonus = -0.01 if mod['group'] != 'Other' else 0.0
@@ -348,6 +362,7 @@ def match_sulfide_from_ima(models, el_mol_row, include_exotic=False):
     if len(poly_names) > 1:
         final_mod['name'] = " / ".join(poly_names)
     return (final_mod, best_norm)
+
 def split_al_coordination(apfu_dict, t_total=4.0):
     res = apfu_dict.copy()
     al_tot = res.pop('Al', 0.0)
@@ -357,16 +372,13 @@ def split_al_coordination(apfu_dict, t_total=4.0):
     if al_vi > 0: res['Al(VI)'] = al_vi
     if al_iv > 0: res['Al(IV)'] = al_iv
     return res
+
 st.title("💎 Калькулятор кристаллохимических формул минералов (EPMA / IMA)")
 st.markdown("Пакетная обработка микрозондовых анализов (силикаты, оксиды, карбонаты, фосфаты и сульфиды): диагностика видов по базе IMA/RRUFF и расчёт формул.")
 
 with st.sidebar:
     st.header("⚙️ Параметры расчёта")
-    include_exotic = st.checkbox(
-        "Включать полиморфы ВД / ВТ в основной поиск (Indialite, Coesite и др.)",
-        value=False,
-        help="Если отключено, редкие высокобарические и высокотемпературные фазы выносятся в справочный столбец альтернатив."
-    )
+    include_exotic = st.checkbox("Включать полиморфы ВД / ВТ в основной поиск (Indialite, Coesite и др.)", value=False)
     st.divider()
     st.subheader("База минералов IMA")
     custom_db = st.file_uploader("Загрузить обновлённый CSV из RRUFF (необязательно)", type=["csv", "xlsx"])
@@ -380,7 +392,6 @@ except Exception:
     st.stop()
 
 uploaded_file = st.file_uploader("📂 Загрузите Excel-файл с результатами микрозондового анализа (.xlsx)", type=["xlsx", "xls"])
-
 if uploaded_file is not None:
     raw_df = pd.read_excel(uploaded_file, header=None)
     new_headers = [
@@ -412,6 +423,7 @@ if uploaded_file is not None:
 
     total_ox_raw = ox_amounts.sum(axis=1)
     grouped_rows = {}
+
     for idx in df.index:
         spectrum_name = str(df.loc[idx, 'Spectrum']).strip()
         if total_ox_raw[idx] == 0:
@@ -438,7 +450,6 @@ if uploaded_file is not None:
                 row_dict = {'Spectrum': spectrum_name, 'Mineral': 'Unidentified Sulfide', 'Formula': formula_str, 'Total_%': round(raw_wt_sum[idx], 2), **table_elements}
                 grouped_rows.setdefault("Unidentified Sulfides", []).append(row_dict)
             continue
-
         total_pos_charge = sum(
             cat_amounts.loc[idx, col] * ELEMENT_PHYSICS[info['element']][1]
             for col, info in comp_info_map.items() if info['type'] == 'oxide'
