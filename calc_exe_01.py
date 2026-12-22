@@ -19,8 +19,10 @@ ELEMENT_PHYSICS = {
     'Sn': (118.71, 4, 0.69), 'Cr': (52.00, 3, 0.615), 'V': (50.94, 3, 0.64), 'Ga': (69.72, 3, 0.62),
     'Ti': (47.87, 4, 0.605), 'Nb': (92.91, 5, 0.64), 'Ta': (180.95, 5, 0.64), 'Mo': (95.95, 6, 0.59),
     'W': (183.84, 6, 0.60), 'Al': (26.98, 3, 0.535), 'Fe3+': (55.85, 3, 0.49), 'Ge': (72.63, 4, 0.53),
-    'As': (74.92, 5, 0.46), 'Be': (9.01, 2, 0.27), 'Si': (28.09, 4, 0.40), 'P': (30.97, 5, 0.38),
-    'B': (10.81, 3, 0.11), 'C': (12.011, 4, 0.15), 'S': (32.06, 6, 0.12),
+    'As': (74.92, 3, 0.58), 'Sb': (121.76, 3, 0.76), 'Ag': (107.87, 1, 1.15), 'Au': (196.97, 1, 1.37),
+    'Hg': (200.59, 2, 1.02), 'Tl': (204.38, 1, 1.50), 'Te': (127.60, -2, 2.21), 'Se': (78.97, -2, 1.98),
+    'Be': (9.01, 2, 0.27), 'Si': (28.09, 4, 0.40), 'P': (30.97, 5, 0.38),
+    'B': (10.81, 3, 0.11), 'C': (12.011, 4, 0.15), 'S': (32.06, -2, 1.84),
     'O': (15.999, -2, 1.40), 'F': (18.998, -1, 1.33), 'Cl': (35.45, -1, 1.81), 'H': (1.008, 1, 0.10),
     'Al(VI)': (26.98, 3, 0.535), 'Al(IV)': (26.98, 3, 0.390)
 }
@@ -44,6 +46,8 @@ def parse_component(col_name):
     name = str(col_name).strip()
     if name in ['F', 'Cl']:
         return {'type': 'halogen', 'element': name, 'mw': ELEMENT_PHYSICS[name][0], 'cat': 0, 'ox': 0}
+    if name in ELEMENT_PHYSICS and name not in ['O', 'H', 'F', 'Cl']:
+        return {'type': 'element', 'element': name, 'mw': ELEMENT_PHYSICS[name][0], 'cat': 1, 'ox': 0}
     parts = re.findall(r'([A-Z][a-z]?)(\d*)', name)
     if not parts: return None
     mw, cat_el, cat_count, ox_count = 0.0, None, 0, 0
@@ -95,7 +99,22 @@ def parse_ima_formula(chem_str, min_name=""):
     if 'B' in counts: return None
     ox_total, h_total = counts.get('O', 0.0), counts.get('H', 0.0)
     f_cl_total = counts.get('F', 0.0) + counts.get('Cl', 0.0)
-    if ox_total == 0: return None
+    s_se_te_total = counts.get('S', 0.0) + counts.get('Se', 0.0) + counts.get('Te', 0.0)
+
+    if ox_total == 0:
+        if s_se_te_total == 0 and ('As' not in counts and 'Sb' not in counts):
+            return None
+        return {
+            'is_sulfide': True,
+            'all_atoms': counts,
+            'sum_atoms': sum(counts.values()),
+            's_count': s_se_te_total,
+            'heavy_cats': {k: v for k, v in counts.items() if k not in ['S', 'Se', 'Te']},
+            'light_cats': {},
+            'sum_heavy_cat': sum(v for k, v in counts.items() if k not in ['S', 'Se', 'Te']),
+            'neg_charge': s_se_te_total * 2.0,
+            'oh_apfu': 0.0, 'f_apfu': 0.0
+        }
 
     anhydrous_ox = (ox_total - h_total) if (ox_total - h_total) > 0 else ox_total
     neg_charge = anhydrous_ox * 2.0 + h_total * 1.0 + f_cl_total * 1.0
@@ -105,6 +124,7 @@ def parse_ima_formula(chem_str, min_name=""):
     
     if not heavy_cats or neg_charge <= 0: return None
     return {
+        'is_sulfide': False,
         'heavy_cats': heavy_cats, 'light_cats': light_cats,
         'sum_heavy_cat': sum(heavy_cats.values()), 'neg_charge': neg_charge,
         'oh_apfu': h_total, 'f_apfu': counts.get('F', 0.0)
@@ -178,6 +198,7 @@ def match_mineral_from_ima(models, cat_row, total_pos_charge, f_raw_mol=0.0, mea
 
     candidates = []
     for mod in models:
+        if mod.get('is_sulfide'): continue
         req_els = set(mod['heavy_cats'].keys())
         allow_ca_ree = (('Ca' in req_els) != bool(req_els & ree_set))
         is_garnet = (mod['group'] == 'Garnet')
@@ -254,6 +275,45 @@ def match_mineral_from_ima(models, cat_row, total_pos_charge, f_raw_mol=0.0, mea
     final_mod['exotic_alternatives'] = exotic_poly
     return (final_mod, best_norm)
 
+def match_sulfide_from_ima(models, el_mol_row, include_exotic=False):
+    tot_atoms = el_mol_row.sum()
+    if tot_atoms == 0: return None
+    major_els = {el for el, val in el_mol_row.items() if val / tot_atoms > 0.08}
+    
+    fe_m, s_m = el_mol_row.get('Fe', 0.0), el_mol_row.get('S', 0.0)
+    if s_m > 0 and (fe_m + s_m) / tot_atoms > 0.95 and 0.80 <= (fe_m / s_m) <= 0.97:
+        return ({'name': 'Pyrrhotite', 'group': 'Pyrrhotite', 'is_sulfide': True, 's_count': 1.0}, 1.0 / s_m)
+
+    candidates = []
+    for mod in models:
+        if not mod.get('is_sulfide'): continue
+        req_els = set(mod['all_atoms'].keys())
+        if not req_els.issubset(major_els): continue
+        if not major_els.issubset(req_els): continue
+
+        norm = mod['sum_atoms'] / tot_atoms
+        prop_error = sum(abs(el_mol_row.get(el, 0.0) * norm - cnt) / mod['sum_atoms'] for el, cnt in mod['all_atoms'].items())
+        if prop_error > 0.08: continue
+
+        exotic_penalty = 0.0 if (include_exotic or not mod['is_exotic']) else 0.50
+        grp_bonus = -0.01 if mod['group'] != 'Other' else 0.0
+        score = prop_error + len(req_els) * 0.01 + grp_bonus + exotic_penalty
+        candidates.append((score, mod, norm))
+
+    if not candidates: return None
+    candidates.sort(key=lambda x: x[0])
+    best_score, best_mod, best_norm = candidates[0]
+
+    poly_names = [best_mod['name']]
+    for sc, m, _ in candidates[1:]:
+        if abs(sc - best_score) < 0.005 and m['all_atoms'] == best_mod['all_atoms'] and not m['is_exotic']:
+            if m['name'] not in poly_names: poly_names.append(m['name'])
+
+    final_mod = best_mod.copy()
+    if len(poly_names) > 1:
+        final_mod['name'] = " / ".join(poly_names)
+    return (final_mod, best_norm)
+
 def split_al_coordination(apfu_dict, t_total=4.0):
     res = apfu_dict.copy()
     al_tot = res.pop('Al', 0.0)
@@ -264,7 +324,7 @@ def split_al_coordination(apfu_dict, t_total=4.0):
     if al_iv > 0: res['Al(IV)'] = al_iv
     return res
 st.title("💎 Калькулятор кристаллохимических формул минералов (EPMA / IMA)")
-st.markdown("Пакетная обработка микрозондовых анализов: диагностика видов по базе IMA/RRUFF, расчёт атомных коэффициентов (`apfu`), летучих компонентов и поправок $-\\text{O}\\equiv(\\text{F},\\text{Cl})$.")
+st.markdown("Пакетная обработка микрозондовых анализов (силикаты, оксиды, карбонаты, фосфаты и сульфиды): диагностика видов по базе IMA/RRUFF и расчёт формул.")
 
 with st.sidebar:
     st.header("⚙️ Параметры расчёта")
@@ -299,6 +359,7 @@ if uploaded_file is not None:
     df.reset_index(drop=True, inplace=True)
 
     mol_amounts, cat_amounts, ox_amounts, hal_amounts = [pd.DataFrame(index=df.index) for _ in range(4)]
+    el_amounts = pd.DataFrame(index=df.index)
     comp_info_map, raw_wt_sum = {}, pd.Series(0.0, index=df.index)
 
     for col in df.columns:
@@ -312,12 +373,37 @@ if uploaded_file is not None:
                 mol_amounts[col], cat_amounts[col], ox_amounts[col] = mol, mol * info['cat'], mol * info['ox']
             elif info['type'] == 'halogen':
                 hal_amounts[col] = mol
+            elif info['type'] == 'element':
+                el_amounts[col] = mol
 
     total_ox_raw = ox_amounts.sum(axis=1)
     grouped_rows = {}
     for idx in df.index:
         spectrum_name = str(df.loc[idx, 'Spectrum']).strip()
-        if total_ox_raw[idx] == 0: continue
+        if total_ox_raw[idx] == 0:
+            if el_amounts.empty or el_amounts.loc[idx].sum() == 0:
+                continue
+            el_row = el_amounts.loc[idx]
+            sulf_hit = match_sulfide_from_ima(all_models, el_row, include_exotic)
+            if sulf_hit:
+                mod, norm = sulf_hit
+                grp, min_name = mod['group'], mod['name']
+                group_name = grp if '(IMA)' in grp else f"{grp} (IMA)"
+                apfu_cur = {el: val * norm for el, val in el_row.items() if val > 0}
+                order_key = lambda x: (1 if x in ['S', 'Se', 'Te'] else (0.5 if x in ['As', 'Sb', 'Bi'] else 0), -ELEMENT_PHYSICS[x][0])
+                els = sorted(apfu_cur.keys(), key=order_key)
+                formula_str = "".join([f"{el}{apfu_cur[el]:.2f}" for el in els if apfu_cur[el] >= 0.005])
+                table_elements = {el: round(apfu_cur[el], 3) for el in els}
+                row_dict = {'Spectrum': spectrum_name, 'Mineral': min_name, 'Formula': formula_str, 'Total_%': round(raw_wt_sum[idx], 2), 'Sum_Atoms': round(sum(apfu_cur.values()), 3), **table_elements}
+                grouped_rows.setdefault(group_name, []).append(row_dict)
+            else:
+                apfu_cur = {el: (val / el_row.sum()) * 100.0 for el, val in el_row.items() if val > 0}
+                els = list(apfu_cur.keys())
+                formula_str = "".join([f"{el}{apfu_cur[el]:.1f}%" for el in els])
+                table_elements = {el: round(apfu_cur[el], 2) for el in els}
+                row_dict = {'Spectrum': spectrum_name, 'Mineral': 'Unidentified Sulfide', 'Formula': formula_str, 'Total_%': round(raw_wt_sum[idx], 2), **table_elements}
+                grouped_rows.setdefault("Unidentified Sulfides", []).append(row_dict)
+            continue
 
         total_pos_charge = sum(
             cat_amounts.loc[idx, col] * ELEMENT_PHYSICS[info['element']][1]
