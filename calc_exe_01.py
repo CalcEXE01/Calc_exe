@@ -75,7 +75,8 @@ def parse_ima_formula(chem_str, min_name=""):
     clean = re.sub(r'\^[^^]+\^', '', s)
     clean = re.sub(r'\[box\](_\d*\.?\d*_)?', '', clean)
     clean = clean.replace('_', '').replace('[', '(').replace(']', ')')
-    clean = re.sub(r'\(([A-Z][a-z]?),[^()]+\)', r'\1', clean)
+    for _ in range(3):
+        clean = re.sub(r'\(([A-Z][a-z]?),[^()]+\)', r'\1', clean)
     if ',' in clean: return None
     
     for _ in range(5):
@@ -101,8 +102,9 @@ def parse_ima_formula(chem_str, min_name=""):
     f_cl_total = counts.get('F', 0.0) + counts.get('Cl', 0.0)
     s_se_te_total = counts.get('S', 0.0) + counts.get('Se', 0.0) + counts.get('Te', 0.0)
 
-    if ox_total == 0:
-        if s_se_te_total == 0 and ('As' not in counts and 'Sb' not in counts):
+       if ox_total == 0:
+        # Разрешаем сульфиды, сульфосоли, арсениды и самородные элементы (Bi, Au, Ag, Cu и др.)
+        if any(el in counts for el in ['F', 'Cl', 'H', 'O']):
             return None
         return {
             'is_sulfide': True,
@@ -278,26 +280,59 @@ def match_mineral_from_ima(models, cat_row, total_pos_charge, f_raw_mol=0.0, mea
 def match_sulfide_from_ima(models, el_mol_row, include_exotic=False):
     tot_atoms = el_mol_row.sum()
     if tot_atoms == 0: return None
-    major_els = {el for el, val in el_mol_row.items() if val / tot_atoms > 0.08}
+    # Порог главных элементов 5.5% (чтобы Fe/Zn в блёклых рудах 2/29 = 6.9% учитывались, а примеси <5% не мешали)
+    major_els = {el for el, val in el_mol_row.items() if val / tot_atoms > 0.055}
     
-    fe_m, s_m = el_mol_row.get('Fe', 0.0), el_mol_row.get('S', 0.0)
-    if s_m > 0 and (fe_m + s_m) / tot_atoms > 0.95 and 0.80 <= (fe_m / s_m) <= 0.97:
-        return ({'name': 'Pyrrhotite', 'group': 'Pyrrhotite', 'is_sulfide': True, 's_count': 1.0}, 1.0 / s_m)
+    # Изоморфные семейства сульфидов и сульфосолей
+    sulf_families = [
+        {'Zn', 'Fe', 'Cd', 'Mn', 'Hg'},
+        {'Cu', 'Ag'},
+        {'Sb', 'As', 'Bi'},
+        {'Fe', 'Co', 'Ni'},
+        {'S', 'Se', 'Te'}
+    ]
+    def get_sulf_family(el):
+        for fam in sulf_families:
+            if el in fam: return fam
+        return {el}
+
+    # Пирротин Fe(1-x)S: нормируем на 1 атом металла (Fe+Co+Ni+Mn = 1.00 -> Fe1.00S1.12)
+    fe_grp = sum(el_mol_row.get(e, 0.0) for e in ['Fe', 'Co', 'Ni', 'Mn'])
+    s_m = el_mol_row.get('S', 0.0)
+    if s_m > 0 and fe_grp > 0 and (fe_grp + s_m) / tot_atoms > 0.95 and 0.80 <= (fe_grp / s_m) <= 0.98:
+        return ({'name': 'Pyrrhotite', 'group': 'Pyrrhotite', 'is_sulfide': True, 's_count': 1.0}, 1.0 / fe_grp)
 
     candidates = []
     for mod in models:
         if not mod.get('is_sulfide'): continue
         req_els = set(mod['all_atoms'].keys())
-        if not req_els.issubset(major_els): continue
-        if not major_els.issubset(req_els): continue
+        
+        allowed_els = set()
+        for r_el in req_els: allowed_els |= get_sulf_family(r_el)
+        if not major_els.issubset(allowed_els): continue
+
+        # Правило доминирующего компонента в позиции сульфида
+        not_dom = False
+        for r_el in req_els:
+            fam = get_sulf_family(r_el)
+            max_f = max((el_mol_row.get(e, 0.0) for e in fam), default=0.0)
+            if max_f == 0 or (len(fam) > 1 and el_mol_row.get(r_el, 0.0) < max_f * 0.90):
+                not_dom = True
+                break
+        if not_dom: continue
 
         norm = mod['sum_atoms'] / tot_atoms
-        prop_error = sum(abs(el_mol_row.get(el, 0.0) * norm - cnt) / mod['sum_atoms'] for el, cnt in mod['all_atoms'].items())
-        if prop_error > 0.08: continue
+        prop_error = 0.0
+        for r_el, r_cnt in mod['all_atoms'].items():
+            fam = get_sulf_family(r_el)
+            meas_iso = sum(el_mol_row.get(e, 0.0) * norm for e in fam)
+            prop_error += abs(meas_iso - r_cnt) / mod['sum_atoms']
+            
+        if prop_error > 0.07: continue
 
         exotic_penalty = 0.0 if (include_exotic or not mod['is_exotic']) else 0.50
         grp_bonus = -0.01 if mod['group'] != 'Other' else 0.0
-        score = prop_error + len(req_els) * 0.01 + grp_bonus + exotic_penalty
+        score = prop_error + len(req_els) * 0.012 + grp_bonus + exotic_penalty
         candidates.append((score, mod, norm))
 
     if not candidates: return None
@@ -313,7 +348,6 @@ def match_sulfide_from_ima(models, el_mol_row, include_exotic=False):
     if len(poly_names) > 1:
         final_mod['name'] = " / ".join(poly_names)
     return (final_mod, best_norm)
-
 def split_al_coordination(apfu_dict, t_total=4.0):
     res = apfu_dict.copy()
     al_tot = res.pop('Al', 0.0)
