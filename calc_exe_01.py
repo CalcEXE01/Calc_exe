@@ -102,7 +102,7 @@ def parse_ima_formula(chem_str, min_name=""):
     f_cl_total = counts.get('F', 0.0) + counts.get('Cl', 0.0)
     s_se_te_total = counts.get('S', 0.0) + counts.get('Se', 0.0) + counts.get('Te', 0.0)
 
-       if ox_total == 0:
+    if ox_total == 0:
         # Разрешаем сульфиды, сульфосоли, арсениды и самородные элементы (Bi, Au, Ag, Cu и др.)
         if any(el in counts for el in ['F', 'Cl', 'H', 'O']):
             return None
